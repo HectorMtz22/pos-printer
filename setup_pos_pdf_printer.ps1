@@ -9,7 +9,7 @@
 
   Arquitectura:
 
-    Flutter / nc / lpr  --TCP-->  127.0.0.1:9100
+    Flutter / nc / lpr  --TCP-->  127.0.0.1:9101
                                        |
                                        v
                             posprinterd.py  (ScheduledTask AtLogOn)
@@ -21,11 +21,12 @@
                             %USERPROFILE%\pos_tickets_pdf\ticket_*.pdf
 
   Equivalente del macOS setup_pos_pdf_printer.sh — escucha en
-  127.0.0.1:9100 y convierte ESC/POS a PDF con reportlab. Tambien crea
-  una impresora "POS_PDF" en Settings → Bluetooth & devices → Printers
-  & scanners apuntando a un Standard TCP/IP port local; en su mayoria
-  sirve como sanity check. Desde Flutter el camino recomendado sigue
-  siendo TCP directo a 127.0.0.1:9100.
+  127.0.0.1:9101 (mismo puerto que macOS) y convierte ESC/POS a PDF
+  con reportlab. Tambien crea una impresora "POS_PDF" en Settings →
+  Bluetooth & devices → Printers & scanners apuntando a un Standard
+  TCP/IP port local; en su mayoria sirve como sanity check. Desde
+  Flutter el camino recomendado sigue siendo TCP directo a
+  127.0.0.1:9101.
 
 .PARAMETER Action
   install   crea venv, daemon, scheduled task e impresora de Windows.
@@ -51,7 +52,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 # ---- Config --------------------------------------------------------------
-$Script:Port      = 9100
+# Port 9101 mirrors the macOS sibling so the same Flutter network-printer
+# config works on both platforms; 9100 collides with real JetDirect setups
+# more often than 9101 does, which is why mac chose 9101.
+$Script:Port      = 9101
 $Script:Queue     = 'POS_PDF'
 $Script:PortName  = 'POS_PDF_PORT'
 $Script:TaskName  = 'POS_PDF_Daemon'
@@ -63,7 +67,8 @@ $Script:DaemonLog = Join-Path $Script:FilterDir 'posprinterd.log'
 $Script:VenvDir   = Join-Path $Script:FilterDir '.venv'
 $Script:VenvPy    = Join-Path $Script:VenvDir 'Scripts\python.exe'
 $Script:VenvPyw   = Join-Path $Script:VenvDir 'Scripts\pythonw.exe'
-$Script:Wrapper   = Join-Path $Script:FilterDir 'posprinterd_run.cmd'
+# Orphan from older installs that used a .cmd wrapper; deleted at install.
+$Script:LegacyWrapper = Join-Path $Script:FilterDir 'posprinterd_run.cmd'
 
 # ---- Output helpers ------------------------------------------------------
 function Write-Heading([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
@@ -323,13 +328,20 @@ function Write-DaemonPy {
   $code = @'
 #!/usr/bin/env python3
 """
-Daemon TCP estilo JetDirect: escucha en 127.0.0.1:9100, lee los bytes de
-cada conexion hasta EOF (o IDLE_TIMEOUT) y los pasa por escpos_to_pdf.py.
+Daemon TCP estilo JetDirect: escucha en 127.0.0.1:9101 (mismo puerto
+que la version macOS), lee los bytes de cada conexion hasta EOF (o
+IDLE_TIMEOUT) y los pasa por escpos_to_pdf.py.
 
-En Windows lo lanza el ScheduledTask POS_PDF_Daemon via pythonw.exe.
+En Windows lo lanza el ScheduledTask POS_PDF_Daemon directamente con
+pythonw.exe (sin wrapper .cmd, para no flashear consola al inicio).
+Si el daemon muere, Task Scheduler lo reinicia en <= 1 minuto via su
+politica de restart-on-failure.
+
 Como pythonw.exe descarta stderr/stdout, el daemon escribe su propio
-log al archivo apuntado por POSPRINTERD_LOG.
+log al archivo apuntado por POSPRINTERD_LOG (default:
+%LOCALAPPDATA%\\pos_pdf_filter\\posprinterd.log).
 """
+import argparse
 import os
 import socket
 import subprocess
@@ -337,7 +349,7 @@ import sys
 import threading
 
 HOST = "127.0.0.1"
-PORT = int(os.environ.get("POSPRINTERD_PORT", "9100"))
+DEFAULT_PORT = int(os.environ.get("POSPRINTERD_PORT", "9101"))
 FILTER_DIR = os.environ.get("POS_PDF_FILTER_DIR") \
     or os.path.join(os.environ.get("LOCALAPPDATA",
                                     os.path.expanduser("~")),
@@ -402,14 +414,18 @@ def handle(conn, addr):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args, _ = ap.parse_known_args()
+    port = args.port
     log("inicio pid=%d %s:%d filtro=%s"
-        % (os.getpid(), HOST, PORT, FILTER))
+        % (os.getpid(), HOST, port, FILTER))
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        s.bind((HOST, PORT))
+        s.bind((HOST, port))
     except OSError as e:
-        log("bind %s:%d fallo: %s" % (HOST, PORT, e))
+        log("bind %s:%d fallo: %s" % (HOST, port, e))
         sys.exit(1)
     s.listen(8)
     while True:
@@ -422,21 +438,6 @@ if __name__ == "__main__":
     main()
 '@
   Set-Content -Path $Script:DaemonPy -Value $code -Encoding UTF8
-}
-
-# ---- Wrapper .cmd to set env vars and launch pythonw --------------------
-function Write-WrapperCmd {
-  $content = @"
-@echo off
-set POSPRINTERD_PORT=$($Script:Port)
-set POS_PDF_FILTER_DIR=$($Script:FilterDir)
-set POS_PDF_VENV_PY=$($Script:VenvPy)
-set POS_PDF_FILTER=$($Script:FilterPy)
-set POSPRINTERD_LOG=$($Script:DaemonLog)
-set POS_PDF_OUT_DIR=$($Script:OutDir)
-start "" "$($Script:VenvPyw)" "$($Script:DaemonPy)"
-"@
-  Set-Content -Path $Script:Wrapper -Value $content -Encoding Ascii
 }
 
 # ---- Port helpers --------------------------------------------------------
@@ -467,18 +468,36 @@ function Unregister-DaemonTask {
 }
 
 function Register-DaemonTask {
-  Write-WrapperCmd
+  # Clean up any wrapper.cmd left over from older installs (the wrapper
+  # caused a console flash at logon; we now launch pythonw.exe directly).
+  if (Test-Path $Script:LegacyWrapper) {
+    Remove-Item $Script:LegacyWrapper -ErrorAction SilentlyContinue
+  }
 
   $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
-  $action  = New-ScheduledTaskAction -Execute $Script:Wrapper
+  # Launch pythonw.exe directly so no cmd.exe console flashes on logon.
+  # Quote the script path in case it sits under a path with spaces.
+  $actionArg = '"{0}" --port {1}' -f $Script:DaemonPy, $Script:Port
+  $action = New-ScheduledTaskAction `
+    -Execute $Script:VenvPyw `
+    -Argument $actionArg `
+    -WorkingDirectory $Script:FilterDir
+
   $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
+
+  # KeepAlive equivalent: if pythonw.exe dies, Task Scheduler re-runs
+  # the action after 1 minute, up to 99 times. With the wrapper gone,
+  # the action's exit code now reflects the daemon's exit code.
   $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -RestartCount 99 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
     -Hidden
+
   $principal = New-ScheduledTaskPrincipal `
     -UserId $userId `
     -LogonType Interactive `
