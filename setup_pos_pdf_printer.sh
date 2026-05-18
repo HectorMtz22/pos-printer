@@ -5,21 +5,35 @@
 # Crea una impresora virtual en macOS para PROBAR EL LAYOUT de tickets
 # POS (Kiwi POS) generados como ESC/POS desde Flutter.
 #
-# Crea DOS colas, para cubrir ambos escenarios:
+# Arquitectura (macOS 26 Tahoe-compatible):
 #
-#   1) "POS_PDF_Raw"  -> cola RAW que captura los bytes ESC/POS tal cual
-#                        y un filtro Python los convierte a un PDF visual
-#                        (simula el papel térmico). Esta es la que usas
-#                        con flutter_thermal_printer / esc_pos_utils_plus.
+#   Flutter / nc / lpr  --TCP-->  127.0.0.1:9100
+#                                     |
+#                                     v
+#                          posprinterd.py  (LaunchAgent)
+#                                     |
+#                                     v
+#                          escpos_to_pdf.py
+#                                     |
+#                                     v
+#                          ~/pos_tickets_pdf/ticket_*.pdf
 #
-#   2) "POS_PDF_Doc"  -> impresora PDF nativa de macOS, por si en algún
-#                        momento imprimes un PDF/render normal desde la app.
+# Apple removio en macOS Tahoe los backends CUPS "pdf" y "file" y las
+# colas raw, asi que la unica forma fiable de tener una impresora visible
+# en "Ajustes del Sistema -> Impresoras y escaneres" es una cola socket://
+# apuntando a un daemon local que recibe ESC/POS y produce un PDF.
+#
+# Para Flutter (flutter_thermal_printer/esc_pos_utils_plus) la ruta
+# recomendada es CONECTAR DIRECTO a 127.0.0.1:9100 (modo "network
+# printer"). La cola CUPS existe sobre todo para que aparezca en
+# Impresoras y escaneres como sanity check.
 #
 # Uso:
 #   chmod +x setup_pos_pdf_printer.sh
-#   ./setup_pos_pdf_printer.sh install      # crea las colas
+#   ./setup_pos_pdf_printer.sh install      # crea daemon + cola CUPS
+#   ./setup_pos_pdf_printer.sh selftest     # imprime ticket de prueba
 #   ./setup_pos_pdf_printer.sh status       # ver estado
-#   ./setup_pos_pdf_printer.sh remove       # elimina las colas
+#   ./setup_pos_pdf_printer.sh remove       # elimina daemon + cola
 #
 # Salida de los PDFs:  ~/pos_tickets_pdf/
 #
@@ -28,14 +42,19 @@ set -euo pipefail
 OUT_DIR="${HOME}/pos_tickets_pdf"
 FILTER_DIR="${HOME}/.pos_pdf_filter"
 FILTER_PY="${FILTER_DIR}/escpos_to_pdf.py"
+DAEMON_PY="${FILTER_DIR}/posprinterd.py"
+DAEMON_LOG="${FILTER_DIR}/posprinterd.log"
 VENV_DIR="${FILTER_DIR}/.venv"
 VENV_PY="${VENV_DIR}/bin/python3"
-RAW_QUEUE="POS_PDF_Raw"
-DOC_QUEUE="POS_PDF_Doc"
+QUEUE="POS_PDF"
+PORT=9101
+LAUNCH_LABEL="com.kilo.posprinterd"
+PLIST="${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist"
 
 # ---------------------------------------------------------------------------
-# Filtro: ESC/POS  ->  PDF  (renderiza estilo papel térmico 80mm)
-# Se invoca por CUPS o manualmente:  python3 escpos_to_pdf.py < bytes
+# Filtro: ESC/POS  ->  PDF  (renderiza estilo papel termico 80mm)
+# Se invoca por el daemon o manualmente:
+#   cat ticket.escpos | $VENV_PY $FILTER_PY
 # ---------------------------------------------------------------------------
 write_filter() {
   mkdir -p "${FILTER_DIR}"
@@ -253,7 +272,153 @@ PYEOF
 }
 
 # ---------------------------------------------------------------------------
+# Daemon TCP en 127.0.0.1:9100 — recibe ESC/POS y lo pasa al filtro.
+# ---------------------------------------------------------------------------
+write_daemon() {
+  mkdir -p "${FILTER_DIR}"
+  cat > "${DAEMON_PY}" <<'PYEOF'
+#!/usr/bin/env python3
+"""
+Daemon TCP estilo JetDirect: escucha en 127.0.0.1:9100, lee los bytes de
+cada conexion hasta EOF y los pasa por escpos_to_pdf.py.
+
+Es invocado por launchd (LaunchAgent com.kilo.posprinterd). Para uso
+manual:
+    PYTHONUNBUFFERED=1 ~/.pos_pdf_filter/.venv/bin/python3 \
+        ~/.pos_pdf_filter/posprinterd.py
+"""
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("POSPRINTERD_PORT", "9100"))
+FILTER_DIR = os.path.expanduser("~/.pos_pdf_filter")
+VENV_PY = os.path.join(FILTER_DIR, ".venv", "bin", "python3")
+FILTER = os.path.join(FILTER_DIR, "escpos_to_pdf.py")
+IDLE_TIMEOUT = 2.0  # seg sin datos despues del primer byte = fin de job
+
+
+def log(msg):
+    sys.stderr.write("[posprinterd] %s\n" % msg)
+    sys.stderr.flush()
+
+
+def handle(conn, addr):
+    try:
+        conn.settimeout(IDLE_TIMEOUT)
+        buf = bytearray()
+        while True:
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if not buf:
+            return
+        log("%s envio %d bytes" % (addr, len(buf)))
+        try:
+            subprocess.run(
+                [VENV_PY, FILTER],
+                input=bytes(buf),
+                check=False,
+                timeout=30,
+            )
+        except Exception as e:
+            log("filtro fallo: %s" % e)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def main():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((HOST, PORT))
+    s.listen(8)
+    log("escuchando en %s:%d (filtro=%s)" % (HOST, PORT, FILTER))
+    while True:
+        c, a = s.accept()
+        t = threading.Thread(target=handle, args=(c, a), daemon=True)
+        t.start()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+  chmod +x "${DAEMON_PY}"
+}
+
+# ---------------------------------------------------------------------------
+# LaunchAgent plist
+# ---------------------------------------------------------------------------
+write_plist() {
+  mkdir -p "${HOME}/Library/LaunchAgents"
+  cat > "${PLIST}" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${LAUNCH_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${VENV_PY}</string>
+    <string>${DAEMON_PY}</string>
+  </array>
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>POSPRINTERD_PORT</key><string>${PORT}</string>
+  </dict>
+  <key>StandardOutPath</key><string>${DAEMON_LOG}</string>
+  <key>StandardErrorPath</key><string>${DAEMON_LOG}</string>
+</dict>
+</plist>
+PLISTEOF
+}
+
+bootout_agent() {
+  local uid; uid=$(id -u)
+  launchctl bootout "gui/${uid}/${LAUNCH_LABEL}" 2>/dev/null || true
+}
+
+bootstrap_agent() {
+  local uid; uid=$(id -u)
+  launchctl bootstrap "gui/${uid}" "${PLIST}"
+}
+
+wait_for_port() {
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if lsof -nP -iTCP:${PORT} -sTCP:LISTEN >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.3
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
 install() {
+  # Suelta el puerto si ya teniamos un daemon viejo cargado.
+  bootout_agent
+
+  if lsof -nP -iTCP:${PORT} -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "==> AVISO: el puerto ${PORT} esta ocupado por otro proceso:"
+    lsof -nP -iTCP:${PORT} -sTCP:LISTEN
+    echo "    Libera el puerto o cambia PORT en este script."
+    exit 1
+  fi
+
   echo "==> Creando directorio de salida: ${OUT_DIR}"
   mkdir -p "${OUT_DIR}"
 
@@ -268,72 +433,61 @@ install() {
   echo "==> Escribiendo filtro ESC/POS -> PDF"
   write_filter
 
-  echo "==> Creando cola PDF nativa de macOS (${DOC_QUEUE})"
-  # backend pdf nativo de macOS; driver genérico Generic PostScript
-  lpadmin -p "${DOC_QUEUE}" -E \
-    -v "pdf://${OUT_DIR}" \
-    -m "drv:///sample.drv/generic.ppd" \
-    -o printer-is-shared=false 2>/dev/null || \
-  lpadmin -p "${DOC_QUEUE}" -E \
-    -v "pdf://${OUT_DIR}" \
-    -P /System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/PrintCore.framework/Resources/Generic.ppd \
-    -o printer-is-shared=false 2>/dev/null || \
-  echo "   (aviso: cola PDF nativa no creada; usa la RAW para ESC/POS)"
+  echo "==> Escribiendo daemon TCP (${LAUNCH_LABEL})"
+  write_daemon
 
-  echo "==> Creando cola RAW para ESC/POS (${RAW_QUEUE})"
-  # cola raw que vuelca a archivo; el watcher la procesa con el filtro
-  RAW_SPOOL="${HOME}/.pos_raw_spool"
-  mkdir -p "${RAW_SPOOL}"
-  lpadmin -p "${RAW_QUEUE}" -E \
-    -v "file://${RAW_SPOOL}/last.escpos" \
-    -m raw \
-    -o printer-is-shared=false \
-    -o raw=true 2>/dev/null || \
-  lpadmin -p "${RAW_QUEUE}" -E \
-    -v "file://${RAW_SPOOL}/last.escpos" \
-    -o printer-is-shared=false 2>/dev/null
+  echo "==> Instalando LaunchAgent ${PLIST}"
+  write_plist
+  bootstrap_agent
 
-  cupsenable "${RAW_QUEUE}" 2>/dev/null || true
-  cupsaccept "${RAW_QUEUE}" 2>/dev/null || true
-  cupsenable "${DOC_QUEUE}" 2>/dev/null || true
-  cupsaccept "${DOC_QUEUE}" 2>/dev/null || true
-
-  # Permitir backend file:// (CUPS lo bloquea por defecto)
-  if ! grep -q "FileDevice Yes" /etc/cups/cups-files.conf 2>/dev/null; then
-    echo "==> Habilitando FileDevice en CUPS (requiere sudo)"
-    echo "FileDevice Yes" | sudo tee -a /etc/cups/cups-files.conf >/dev/null
-    sudo launchctl stop org.cups.cupsd 2>/dev/null || true
-    sudo launchctl start org.cups.cupsd 2>/dev/null || true
+  echo "==> Esperando a que el daemon escuche en 127.0.0.1:${PORT}"
+  if ! wait_for_port; then
+    echo "    ERROR: el daemon no abrio el puerto. Revisa ${DAEMON_LOG}" >&2
+    tail -n 40 "${DAEMON_LOG}" 2>/dev/null || true
+    exit 1
   fi
+
+  echo "==> (Re)creando cola CUPS ${QUEUE} -> socket://127.0.0.1:${PORT}"
+  lpadmin -x "${QUEUE}" 2>/dev/null || true
+  lpadmin -p "${QUEUE}" -E \
+    -v "socket://127.0.0.1:${PORT}" \
+    -m "drv:///sample.drv/generic.ppd" \
+    -o printer-is-shared=false
+  cupsenable "${QUEUE}" 2>/dev/null || true
+  cupsaccept "${QUEUE}" 2>/dev/null || true
 
   cat <<EOF
 
 ================================================================
-  LISTO. Colas creadas:
+  LISTO.
 
-    ${RAW_QUEUE}   <- usa ESTA con flutter_thermal_printer (ESC/POS)
-    ${DOC_QUEUE}   <- para imprimir PDF/render normal desde la app
+    Daemon  : 127.0.0.1:${PORT}  (LaunchAgent ${LAUNCH_LABEL})
+    Cola    : ${QUEUE}           (visible en Impresoras y escaneres)
+    Salida  : ${OUT_DIR}/        (los PDFs se abren solos)
+    Log     : ${DAEMON_LOG}
 
-  PDFs de salida:  ${OUT_DIR}/   (se abren solos al imprimir)
-
-  PROBAR AHORA con un ticket de muestra:
+  PROBAR AHORA:
     ./setup_pos_pdf_printer.sh selftest
 
-  Desde Flutter, imprime a la cola "${RAW_QUEUE}" o, para layout,
-  envia los bytes ESC/POS directo al filtro (usa el python del venv):
+  DESDE FLUTTER (flutter_thermal_printer / esc_pos_utils_plus):
+    conecta como impresora de red a  127.0.0.1:${PORT}
+    (bypassea CUPS — es la ruta mas fiable para ESC/POS)
+
+  DESDE CLI:
+    cat ticket.escpos | nc 127.0.0.1 ${PORT}
     cat ticket.escpos | ${VENV_PY} ${FILTER_PY}
 ================================================================
 EOF
 }
 
 selftest() {
-  echo "==> Generando ticket de muestra y convirtiendo a PDF"
-  if [ ! -x "${VENV_PY}" ]; then
-    echo "    venv no encontrado en ${VENV_DIR}. Ejecuta primero: $0 install" >&2
+  echo "==> Generando ticket de muestra y enviandolo a 127.0.0.1:${PORT}"
+  if ! lsof -nP -iTCP:${PORT} -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "    El daemon no escucha. Ejecuta primero: $0 install" >&2
     exit 1
   fi
-  python3 - <<'PYEOF' | "${VENV_PY}" "${FILTER_PY}"
-import sys
+  python3 - <<PYEOF
+import socket, sys
 ESC, GS = 0x1B, 0x1D
 b = bytearray()
 b += bytes([ESC,0x40])
@@ -357,24 +511,55 @@ b += b"Pago: Tarjeta NetPay ****6411\n"; b += b"Autorizacion: 884213\n"
 b += b"\n"; b += bytes([ESC,0x21,0x08]); b += b"Gracias por su compra\n"
 b += bytes([ESC,0x21,0x00]); b += b"www.kiwipos.mx\n"
 b += bytes([ESC,0x64,4]); b += bytes([GS,0x56,66,0])
-sys.stdout.buffer.write(bytes(b))
+s = socket.create_connection(("127.0.0.1", ${PORT}), timeout=5)
+s.sendall(bytes(b))
+s.shutdown(socket.SHUT_WR)
+s.close()
+print("[selftest] %d bytes enviados" % len(b))
 PYEOF
-  echo "==> Listo. Revisa el PDF en ${OUT_DIR}/"
+  # Dar tiempo al daemon a procesar
+  sleep 1
+  echo "==> Listo. Ultimos PDFs:"
+  /bin/ls -lt "${OUT_DIR}" 2>/dev/null | head -3
 }
 
 status() {
-  echo "Colas:"
-  lpstat -p "${RAW_QUEUE}" "${DOC_QUEUE}" 2>/dev/null || true
+  echo "Cola CUPS:"
+  lpstat -p "${QUEUE}" 2>/dev/null || echo "  (no existe; corre: $0 install)"
   echo
-  echo "PDFs generados:"
-  ls -lt "${OUT_DIR}" 2>/dev/null | head -10 || echo "  (ninguno aun)"
+  echo "Device URI:"
+  lpstat -v "${QUEUE}" 2>/dev/null || true
+  echo
+  echo "LaunchAgent ${LAUNCH_LABEL}:"
+  local uid; uid=$(id -u)
+  launchctl print "gui/${uid}/${LAUNCH_LABEL}" 2>/dev/null \
+    | grep -E "^[[:space:]]*(state|pid|program|last exit code)[[:space:]]*=" \
+    || echo "  (no cargado)"
+  echo
+  echo "Puerto ${PORT}:"
+  lsof -nP -iTCP:${PORT} -sTCP:LISTEN 2>/dev/null \
+    || echo "  (no escuchando)"
+  echo
+  echo "Ultimos PDFs en ${OUT_DIR}:"
+  /bin/ls -lt "${OUT_DIR}" 2>/dev/null | head -10 \
+    || echo "  (ninguno aun)"
+  echo
+  echo "Tail del log del daemon:"
+  tail -n 8 "${DAEMON_LOG}" 2>/dev/null || echo "  (sin log)"
 }
 
 remove() {
-  echo "==> Eliminando colas"
-  lpadmin -x "${RAW_QUEUE}" 2>/dev/null || true
-  lpadmin -x "${DOC_QUEUE}" 2>/dev/null || true
-  echo "==> Filtro y PDFs conservados en ${OUT_DIR} y ${FILTER_DIR}"
+  echo "==> Eliminando cola CUPS ${QUEUE}"
+  lpadmin -x "${QUEUE}" 2>/dev/null || true
+
+  echo "==> Desinstalando LaunchAgent ${LAUNCH_LABEL}"
+  local uid; uid=$(id -u)
+  launchctl bootout "gui/${uid}/${LAUNCH_LABEL}" 2>/dev/null || true
+  rm -f "${PLIST}"
+
+  echo "==> Filtro, daemon, venv y PDFs conservados en:"
+  echo "    ${FILTER_DIR}"
+  echo "    ${OUT_DIR}"
   echo "    (borralos manualmente si quieres: rm -rf ${FILTER_DIR})"
 }
 
