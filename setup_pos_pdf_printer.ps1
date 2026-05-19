@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   setup_pos_pdf_printer.ps1 — Windows port of the macOS POS PDF printer.
