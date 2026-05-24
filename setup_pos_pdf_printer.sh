@@ -39,6 +39,14 @@
 #
 set -euo pipefail
 
+# Este script es exclusivo de macOS: depende de launchctl/LaunchAgents y de
+# lpadmin/CUPS con backend socket://, propios de macOS.
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "ERROR: setup_pos_pdf_printer.sh solo funciona en macOS (Darwin)." >&2
+  echo "       En Windows usa setup_pos_pdf_printer.ps1." >&2
+  exit 1
+fi
+
 OUT_DIR="${HOME}/pos_tickets_pdf"
 FILTER_DIR="${HOME}/.pos_pdf_filter"
 FILTER_PY="${FILTER_DIR}/escpos_to_pdf.py"
@@ -67,6 +75,10 @@ Usa reportlab, que mide el ancho REAL del texto en la fuente
 (stringWidth), eliminando los problemas de metricas teoricas.
 Renderiza a ancho de papel 80mm (o 58mm con --mm 58) de forma fiel.
 
+Tambien renderiza imagenes raster ESC/POS (GS v 0), que es el formato
+que emite esc_pos_utils_plus para logos/QR. Sin esto, los bytes del
+bitmap se interpretaban como texto cp437 (cadena "rara").
+
 Uso:
     cat ticket.escpos | python3 escpos_to_pdf.py
     cat ticket.escpos | python3 escpos_to_pdf.py --mm 58
@@ -81,12 +93,14 @@ OUT_DIR = os.path.expanduser("~/pos_tickets_pdf")
 
 
 class Line:
-    __slots__ = ("text", "align", "bold", "dw", "dh", "ul")
+    __slots__ = ("text", "align", "bold", "dw", "dh", "ul", "image")
 
     def __init__(self):
         self.text = ""
         self.align = "left"
         self.bold = self.dw = self.dh = self.ul = False
+        # Si es una imagen raster: (width_bytes, height_px, mode, data)
+        self.image = None
 
 
 class Parser:
@@ -177,7 +191,30 @@ class Parser:
             self.dw = bool((n >> 4) & 0xF)
             self.dh = bool(n & 0xF)
             return i + 3
+        if c == 0x76 and i + 2 < len(d) and d[i + 2] == 0x30:
+            return self._raster(d, i)
         return i + 2
+
+    def _raster(self, d, i):
+        # GS v 0  m xL xH yL yH d1..dk   (Print raster bit image)
+        #   d[i]=GS, d[i+1]=0x76 ('v'), d[i+2]=0x30 ('0')
+        #   m=modo, ancho en bytes = xL+xH*256, alto en puntos = yL+yH*256
+        hdr = i + 3
+        if hdr + 5 > len(d):
+            return len(d)  # truncado: consume el resto, no lo vuelques como texto
+        m = d[hdr]
+        width_bytes = d[hdr + 1] + d[hdr + 2] * 256
+        height = d[hdr + 3] + d[hdr + 4] * 256
+        start = hdr + 5
+        size = width_bytes * height
+        data = bytes(d[start:start + size])
+        if self.cur.text:
+            self._flush()
+        ln = Line()
+        ln.align = self.align
+        ln.image = (width_bytes, height, m, data)
+        self.lines.append(ln)
+        return start + size
 
 
 def build_pdf(lines, path, paper_mm=80):
@@ -201,9 +238,19 @@ def build_pdf(lines, path, paper_mm=80):
     base = size
     line_gap = base * 1.45
 
+    # Paso de punto para imagenes raster: el ancho de referencia del cabezal
+    # termico (512 puntos en 80mm, 384 en 58mm) se mapea al ancho util.
+    ref_dots = 512 if paper_mm >= 80 else 384
+    dot_pitch = usable / ref_dots
+
     total_h = MARGIN
     for ln in lines:
-        total_h += line_gap * (1.9 if ln.dh else 1.0)
+        if ln.image:
+            _, h_px, m, _ = ln.image
+            sy = 2 if m in (2, 3, 50, 51) else 1
+            total_h += h_px * dot_pitch * sy + line_gap * 0.3
+        else:
+            total_h += line_gap * (1.9 if ln.dh else 1.0)
     total_h += MARGIN
     PAGE_H = max(120, total_h)
 
@@ -211,6 +258,51 @@ def build_pdf(lines, path, paper_mm=80):
     y = PAGE_H - MARGIN - base
 
     for ln in lines:
+        if ln.image:
+            w_bytes, h_px, m, data = ln.image
+            w_px = w_bytes * 8
+            px = dot_pitch * (2 if m in (1, 3, 49, 51) else 1)
+            py = dot_pitch * (2 if m in (2, 3, 50, 51) else 1)
+            img_w = w_px * px
+            img_h = h_px * py
+
+            if ln.align == "center":
+                x0 = max(MARGIN, (PAGE_W - img_w) / 2)
+            elif ln.align == "right":
+                x0 = max(MARGIN, PAGE_W - img_w - MARGIN)
+            else:
+                x0 = MARGIN
+
+            top = y + base
+            c.saveState()
+            c.setFillGray(0.0)
+            # Dibuja cada fila como tramos (runs) de pixeles negros contiguos
+            # para minimizar el numero de rectangulos en el PDF.
+            for row in range(h_px):
+                row_off = row * w_bytes
+                ry = top - (row + 1) * py
+                col = 0
+                run = None
+                for bi in range(w_bytes):
+                    pos = row_off + bi
+                    byte = data[pos] if pos < len(data) else 0
+                    for bit in range(8):
+                        if (byte >> (7 - bit)) & 1:
+                            if run is None:
+                                run = col
+                        elif run is not None:
+                            c.rect(x0 + run * px, ry,
+                                   (col - run) * px, py, stroke=0, fill=1)
+                            run = None
+                        col += 1
+                if run is not None:
+                    c.rect(x0 + run * px, ry,
+                           (col - run) * px, py, stroke=0, fill=1)
+            c.restoreState()
+
+            y -= img_h + line_gap * 0.3
+            continue
+
         sz = base * (1.7 if ln.dh else 1.0)
         font = "Courier-Bold" if ln.bold else "Courier"
         txt = ln.text if ln.text else " "
